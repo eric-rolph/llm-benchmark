@@ -36,6 +36,9 @@ datasets = [
     "jinja2>=3.1",
     "datasets>=2.18",
 ]
+pdf = [
+    "playwright>=1.40",
+]
 
 [project.scripts]
 llm-bench = "benchmark.cli:main"

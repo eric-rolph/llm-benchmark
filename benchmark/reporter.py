@@ -587,3 +587,25 @@ def save_html_report(all_results: dict, output_dir: str):
     
     html_path.write_text("\n".join(html), encoding="utf-8")
     console.print(f"HTML → [cyan]{html_path}[/cyan]")
+    return html_path
+
+
+def save_pdf_report(html_path: Path):
+    """Generate a PDF from the HTML report using headless Chromium."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        console.print("[red]PDF generation requires playwright. Please run: pip install llm-benchmark[pdf] && playwright install chromium[/red]")
+        return
+
+    pdf_path = html_path.with_suffix(".pdf")
+    with console.status("[dim]Generating PDF via headless Chromium...[/dim]"):
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(f"file://{html_path.absolute()}")
+            page.wait_for_load_state("networkidle")
+            page.pdf(path=pdf_path, format="A4", print_background=True)
+            browser.close()
+
+    console.print(f"PDF  → [cyan]{pdf_path}[/cyan]")

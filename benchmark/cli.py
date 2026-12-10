@@ -50,7 +50,7 @@ from benchmark.compare import compare_result_files
 from benchmark.console import make_console
 from benchmark.evaluation import leaderboard_results, result_passed
 from benchmark.loader import available_categories, filter_introduced_since, load_tasks
-from benchmark.reporter import print_ab_thinking_summary, print_report, save_results, save_html_report
+from benchmark.reporter import print_ab_thinking_summary, print_report, save_results, save_html_report, save_pdf_report
 from benchmark.session import (
     build_judge,
     discover_models,
@@ -127,6 +127,7 @@ def main():
     parser.add_argument("--dry-run",        action="store_true",     help="Validate task files and check backend connectivity, no inference")
     parser.add_argument("--allow-code-exec",action="store_true",     help="Enable code_exec scoring (runs model-generated Python locally — review tasks first)")
     parser.add_argument("--html-report",    action="store_true",     help="Generate an interactive HTML visual report of the results")
+    parser.add_argument("--pdf-report",     action="store_true",     help="Generate a PDF report from the HTML report (requires playwright)")
     parser.add_argument("--arena",          action="store_true",     help="Arena mode: pairwise ELO competition between all discovered models")
     parser.add_argument("--compare",        nargs=2, metavar=("BASELINE", "CANDIDATE"),
                         help="Compare two saved JSON/JSONL result files and exit")
@@ -368,8 +369,11 @@ def main():
     if args.ab_thinking:
         print_ab_thinking_summary(all_results)
     save_results(all_results, args.output)
-    if args.html_report:
-        save_html_report(all_results, args.output)
+    if args.html_report or args.pdf_report:
+        html_path = save_html_report(all_results, args.output)
+        if args.pdf_report:
+            save_pdf_report(html_path)
+
 
     # ── CI threshold check ────────────────────────────────────────────────
     if args.ci_threshold is not None:
