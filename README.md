@@ -237,7 +237,8 @@ llm-bench --compare old.json new.json --compare-top 20 # show more task deltas
 llm-bench --no-autoload             # skip LM Studio model-load attempt
 llm-bench --allow-code-exec         # enable code_exec/repo_patch/agent_loop scoring (runs generated Python locally)
 llm-bench --ci-threshold 0.80       # exit 1 if overall score < 80%  (CI integration)
-llm-bench --html-report             # write an interactive HTML report
+llm-bench --html-report [PATH]      # write a self-contained static HTML leaderboard report
+llm-bench --report-from results.json --html-report board.html # render HTML leaderboard from saved JSON/JSONL
 llm-bench --arena                   # pairwise ELO arena using an LLM judge
 llm-bench --output my_results       # custom output directory
 ```

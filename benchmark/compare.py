@@ -8,7 +8,7 @@ from rich import box
 from rich.table import Table
 
 from benchmark.console import make_console
-from benchmark.evaluation import CATEGORY_WEIGHTS, leaderboard_results
+from benchmark.metrics import composite_score as _composite
 from benchmark.utils import _avg
 
 console = make_console()
@@ -76,22 +76,6 @@ def _by_model_task(records: list[dict]) -> dict[tuple, dict]:
 
 def _mean_score(records: list[dict]) -> float | None:
     return _avg([record.get("score") for record in records])
-
-
-def _composite(records: list[dict]) -> float | None:
-    records = leaderboard_results(records)
-    by_cat: dict[str, list[float]] = {}
-    for record in records:
-        by_cat.setdefault(record["category"], []).append(record["score"])
-    if not by_cat:
-        return None
-    weighted = 0.0
-    total_weight = 0.0
-    for category, scores in by_cat.items():
-        weight = CATEGORY_WEIGHTS.get(category.lower().strip(), 1.0)
-        weighted += (sum(scores) / len(scores)) * weight
-        total_weight += weight
-    return weighted / total_weight if total_weight else None
 
 
 def compare_records(baseline: list[dict], candidate: list[dict]) -> dict:

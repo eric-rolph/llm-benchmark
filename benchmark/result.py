@@ -28,6 +28,7 @@ def to_record(result: dict) -> dict:
         "task_version": task.get("_version"),
         "task_hash": task_fingerprint(task),
         "category":  task["category"],
+        "difficulty": task.get("difficulty"),
         "benchmark_tier": task_tier(task),
         "contamination_risk": task.get("contamination_risk"),
         "execution_surface": task.get("execution_surface"),

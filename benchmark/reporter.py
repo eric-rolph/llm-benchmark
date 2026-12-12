@@ -1,17 +1,29 @@
 """benchmark/reporter.py - rich console output and result persistence."""
 import csv
 import json
-import math
 import statistics
 from datetime import datetime
-from html import escape
 from pathlib import Path
 
 from rich import box
 from rich.table import Table
 
 from benchmark.console import make_console
-from benchmark.evaluation import CATEGORY_WEIGHTS, E3_EXPECTED_TOKENS, leaderboard_results, result_passed
+from benchmark.evaluation import leaderboard_results, result_passed
+from benchmark.html_report import (
+    load_results_for_report,
+    rank_models,
+    render_html_report,
+    save_html_report,
+)
+from benchmark.metrics import (
+    avg_reasoning_tokens,
+    composite_score as _composite_score,
+    coverage_counts as _coverage_counts,
+    e3_composite as _e3_composite,
+    e3_score as _e3_score,
+    sum_or_none as _sum_or_none,
+)
 from benchmark.result import to_record
 from benchmark.utils import _avg
 
@@ -25,58 +37,6 @@ def _csv_value(value):
         return ""
     return value
 
-
-def _e3_score(score: float, reasoning_tokens: int | None, category: str) -> float | None:
-    """
-    E3-Score (EffiReason-Bench variant):
-        E3 = accuracy × log(expected + 1) / log(actual + 1)
-    Rewards correct answers achieved with fewer reasoning tokens.
-    Returns None when reasoning_tokens == 0 (non-thinking model) so we
-    don't penalise models that produce no chain-of-thought.
-    """
-    if reasoning_tokens is None or reasoning_tokens == 0:
-        return None
-    expected = E3_EXPECTED_TOKENS.get(category.lower().strip(), 500)
-    actual   = max(reasoning_tokens, 1)
-    return score * math.log(expected + 1) / math.log(actual + 1)
-
-
-def _sum_or_none(values: list) -> float | None:
-    present = [float(v) for v in values if v is not None]
-    return sum(present) if present else None
-
-
-def _coverage_counts(results: list, expected_tasks: list[dict] | None = None) -> tuple[int, int]:
-    completed_ids = {r["task"]["id"] for r in results}
-    if expected_tasks is None:
-        return len(completed_ids), len(completed_ids)
-    expected_ids = {task["id"] for task in expected_tasks}
-    return len(completed_ids & expected_ids), len(expected_ids)
-
-
-def _composite_score(
-    results: list,
-    core_only: bool = True,
-    expected_tasks: list[dict] | None = None,
-) -> float | None:
-    """Weighted composite score across categories (harder categories carry more weight)."""
-    completed, expected = _coverage_counts(results, expected_tasks)
-    if expected_tasks is not None and completed < expected:
-        return None
-    if core_only:
-        results = leaderboard_results(results)
-    if not results:
-        return None
-    by_cat: dict = {}
-    for r in results:
-        by_cat.setdefault(r["task"]["category"], []).append(r["score"])
-    w_sum = 0.0
-    w_tot = 0.0
-    for cat, scores in by_cat.items():
-        w = CATEGORY_WEIGHTS.get(cat.lower().strip(), 1.0)
-        w_sum += (sum(scores) / len(scores)) * w
-        w_tot += w
-    return w_sum / w_tot if w_tot > 0 else None
 
 # ── per-task output ───────────────────────────────────────────────────────────
 
@@ -239,7 +199,7 @@ def print_report(all_results: dict, expected_tasks: list[dict] | None = None):
         ("Avg TTFT (ms)",      lambda rs: _avg([r.get("ttft_ms") for r in rs])),
         ("Avg Total (ms)",     lambda rs: _avg([r.get("total_ms") for r in rs])),
         ("Avg Output Tokens",  lambda rs: _avg([r.get("completion_tokens") for r in rs])),
-        ("Avg Think Tokens",   lambda rs: _avg([r.get("reasoning_tokens") for r in rs])),
+        ("Avg Think Tokens",   avg_reasoning_tokens),
         ("Total API Cost",     lambda rs: _sum_or_none([r.get("api_cost") for r in rs])),
         ("Peak VRAM (MB)",     lambda rs: max([r.get("peak_vram_mb") or 0 for r in rs] + [0]) or None),
         ("Avg GPU Util (%)",   lambda rs: _avg([r.get("avg_gpu_util") for r in rs if r.get("avg_gpu_util") is not None])),
@@ -259,7 +219,7 @@ def print_report(all_results: dict, expected_tasks: list[dict] | None = None):
 
     # E3-Score (efficiency-adjusted accuracy) — only shown when thinking tokens are present
     any_thinking = any(
-        r.get("reasoning_tokens", 0) > 0
+        (r.get("reasoning_tokens") or 0) > 0
         for rs in all_results.values() for r in rs
     )
     if any_thinking:
@@ -283,25 +243,9 @@ def print_report(all_results: dict, expected_tasks: list[dict] | None = None):
         # Weighted composite E3
         e3_total_row = ["[bold]E3 Composite ★[/bold]"]
         for m in models:
-            rs = leaderboard_results(all_results[m])
-            by_cat: dict = {}
-            for r in rs:
-                by_cat.setdefault(r["task"]["category"], []).append(r)
-            w_sum, w_tot = 0.0, 0.0
-            for cat, cat_rs in by_cat.items():
-                valid = [
-                    s for s in (
-                        _e3_score(r["score"], r.get("reasoning_tokens"), cat)
-                        for r in cat_rs
-                    )
-                    if s is not None
-                ]
-                if valid:
-                    w = CATEGORY_WEIGHTS.get(cat.lower().strip(), 1.0)
-                    w_sum += (sum(valid) / len(valid)) * w
-                    w_tot += w
+            e3_val = _e3_composite(all_results[m])
             e3_total_row.append(
-                f"[bold]{w_sum/w_tot*100:.1f}%[/bold]" if w_tot > 0 else "—"
+                f"[bold]{e3_val * 100:.1f}%[/bold]" if e3_val is not None else "—"
             )
         e3.add_row(*e3_total_row)
         console.print(e3)
@@ -333,9 +277,9 @@ def print_report(all_results: dict, expected_tasks: list[dict] | None = None):
 
     # Per-difficulty breakdown — only shown when tasks carry a 'difficulty' field
     all_difficulties = sorted({
-        r["task"].get("difficulty", "").lower()
+        str(r["task"].get("difficulty") or "").strip().lower()
         for rs in all_results.values() for r in rs
-        if r["task"].get("difficulty")
+        if str(r["task"].get("difficulty") or "").strip()
     })
     if all_difficulties:
         diff_table = Table(box=box.ROUNDED, title="Accuracy by Difficulty", show_lines=True)
@@ -348,7 +292,10 @@ def print_report(all_results: dict, expected_tasks: list[dict] | None = None):
         for diff in sorted_diffs:
             row = [diff.capitalize()]
             for m in models:
-                rs = [r for r in all_results[m] if r["task"].get("difficulty", "").lower() == diff]
+                rs = [
+                    r for r in all_results[m]
+                    if str(r["task"].get("difficulty") or "").strip().lower() == diff
+                ]
                 if rs:
                     passed = sum(1 for r in rs if result_passed(r))
                     pct = sum(r["score"] for r in rs) / len(rs) * 100
@@ -423,7 +370,7 @@ def print_ab_thinking_summary(all_results: dict):
         score_off = _avg([r["score"] for r in off]) or 0.0
         delta = score_on - score_off
         delta_style = "green" if delta > 0 else ("red" if delta < 0 else "dim")
-        think_tokens = _avg([r.get("reasoning_tokens") for r in on])
+        think_tokens = avg_reasoning_tokens(on)
         ms_on = _avg([r.get("total_ms") for r in on])
         ms_off = _avg([r.get("total_ms") for r in off])
         ms_delta = (
@@ -501,93 +448,6 @@ def save_results(all_results: dict, output_dir: str):
                     r.get("score_detail", ""),
                 ])
     console.print(f"CSV  → [cyan]{csv_path}[/cyan]")
-
-
-def save_html_report(all_results: dict, output_dir: str):
-    """Generate a visual side-by-side HTML comparison of model outputs."""
-    out = Path(output_dir)
-    out.mkdir(exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    html_path = out / f"report_{ts}.html"
-    
-    # Organize by task ID
-    tasks_dict = {}
-    models = list(all_results.keys())
-    for model, results in all_results.items():
-        for r in results:
-            task_id = r["task"]["id"]
-            if task_id not in tasks_dict:
-                tasks_dict[task_id] = {"task": r["task"], "results": {}}
-            tasks_dict[task_id]["results"][model] = r
-
-    # Simple HTML generator
-    html = [
-        "<!DOCTYPE html>",
-        "<html><head><meta charset='utf-8'><title>LLM Benchmark Report</title>",
-        "<style>",
-        "body { font-family: system-ui, -apple-system, sans-serif; background: #0d1117; color: #c9d1d9; margin: 0; padding: 20px; }",
-        "h1 { color: #58a6ff; text-align: center; border-bottom: 1px solid #30363d; padding-bottom: 10px; }",
-        ".task-card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; margin-bottom: 30px; overflow: hidden; }",
-        ".task-header { background: #21262d; padding: 15px 20px; border-bottom: 1px solid #30363d; }",
-        ".task-title { margin: 0; color: #c9d1d9; font-size: 1.2em; }",
-        ".task-category { display: inline-block; background: #1f6feb; color: #ffffff; padding: 2px 8px; border-radius: 12px; font-size: 0.8em; margin-right: 10px; }",
-        ".prompt { background: #0d1117; padding: 10px; border-radius: 4px; border: 1px solid #30363d; white-space: pre-wrap; font-family: monospace; font-size: 0.9em; margin-top: 10px; color: #8b949e; }",
-        ".grid { display: flex; overflow-x: auto; padding: 20px; gap: 20px; }",
-        ".col { flex: 1; min-width: 350px; max-width: 600px; background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 15px; }",
-        ".model-name { margin-top: 0; color: #8a4baf; border-bottom: 1px solid #30363d; padding-bottom: 10px; font-size: 1.1em; }",
-        ".metrics { display: flex; gap: 10px; margin-bottom: 15px; font-size: 0.85em; }",
-        ".metric { background: #21262d; padding: 4px 8px; border-radius: 4px; color: #8b949e; }",
-        ".score-pass { color: #3fb950; font-weight: bold; }",
-        ".score-fail { color: #f85149; font-weight: bold; }",
-        ".reasoning { background: #161b22; border-left: 3px solid #8b949e; padding: 10px; margin-bottom: 15px; font-size: 0.9em; color: #8b949e; font-style: italic; white-space: pre-wrap; }",
-        ".response { white-space: pre-wrap; font-size: 0.95em; line-height: 1.5; }",
-        "</style></head><body>",
-        "<h1>LLM Benchmark Visual Report</h1>"
-    ]
-
-    for task_id, data in tasks_dict.items():
-        task = data["task"]
-        html.append(f"<div class='task-card'>")
-        html.append(f"<div class='task-header'>")
-        html.append(f"<h2 class='task-title'><span class='task-category'>{escape(task.get('category', 'misc'))}</span>{escape(task_id)}</h2>")
-        html.append(f"<div class='prompt'>{escape(task.get('prompt', ''))}</div>")
-        html.append("</div>")
-        html.append("<div class='grid'>")
-        
-        for model in models:
-            r = data["results"].get(model)
-            html.append("<div class='col'>")
-            html.append(f"<h3 class='model-name'>{escape(model)}</h3>")
-            if not r:
-                html.append("<div style='color: #8b949e;'>No result</div></div>")
-                continue
-            
-            score_cls = "score-pass" if result_passed(r) else "score-fail"
-            score_text = f"Score: {r.get('score', 0):.1f}"
-            if r.get("score_detail"):
-                score_text += f" ({r['score_detail'][:50]})"
-                
-            html.append("<div class='metrics'>")
-            html.append(f"<span class='metric {score_cls}'>{escape(score_text)}</span>")
-            if r.get("tps"): html.append(f"<span class='metric'>{r['tps']:.1f} t/s</span>")
-            if r.get("ttft_ms"): html.append(f"<span class='metric'>{r['ttft_ms']:.0f}ms ttft</span>")
-            html.append("</div>")
-            
-            if r.get("reasoning_preview"):
-                reasoning = escape(r["reasoning_preview"])
-                html.append(f"<div class='reasoning'><strong>Reasoning:</strong><br>{reasoning}</div>")
-
-            response = escape(str(r.get("response", "")))
-            html.append(f"<div class='response'>{response}</div>")
-            html.append("</div>")
-            
-        html.append("</div></div>")
-
-    html.append("</body></html>")
-    
-    html_path.write_text("\n".join(html), encoding="utf-8")
-    console.print(f"HTML → [cyan]{html_path}[/cyan]")
-    return html_path
 
 
 def save_pdf_report(html_path: Path):
