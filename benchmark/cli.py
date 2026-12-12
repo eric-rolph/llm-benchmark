@@ -25,7 +25,8 @@ Quick start (llm-bench, or python run.py from a checkout):
   llm-bench --no-autoload            # skip LM Studio model-load attempt
   llm-bench --allow-code-exec        # enable code_exec scoring (runs model-generated Python)
   llm-bench --ci-threshold 0.8       # exit 1 if overall score < 80%  (CI integration)
-  llm-bench --html-report            # generate interactive HTML visual report
+  llm-bench --html-report [PATH]     # generate self-contained static HTML leaderboard report
+  llm-bench --report-from results.json --html-report board.html # render leaderboard from saved JSON/JSONL
   llm-bench --arena                  # ELO arena: pairwise model competition with LLM judge
   llm-bench --compare old new        # compare two saved JSON/JSONL result files
   llm-bench --limit 5                # smoke-test: first 5 tasks per category
@@ -50,7 +51,14 @@ from benchmark.compare import compare_result_files
 from benchmark.console import make_console
 from benchmark.evaluation import leaderboard_results, result_passed
 from benchmark.loader import available_categories, filter_introduced_since, load_tasks
-from benchmark.reporter import print_ab_thinking_summary, print_report, save_results, save_html_report, save_pdf_report
+from benchmark.reporter import (
+    load_results_for_report,
+    print_ab_thinking_summary,
+    print_report,
+    save_html_report,
+    save_pdf_report,
+    save_results,
+)
 from benchmark.session import (
     build_judge,
     discover_models,
@@ -102,10 +110,7 @@ def _filter_tasks_by_ids(tasks: list[dict], task_ids: list[str]) -> list[dict]:
     return filtered
 
 
-def main():
-    tasks_dir = _early_tasks_dir()
-    categories = available_categories(tasks_dir)
-
+def build_parser(categories: list[str]) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Automated LLM benchmark — LM Studio · Ollama · llama.cpp",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -126,8 +131,11 @@ def main():
     parser.add_argument("--list-models",    action="store_true",     help="Alias for --discover")
     parser.add_argument("--dry-run",        action="store_true",     help="Validate task files and check backend connectivity, no inference")
     parser.add_argument("--allow-code-exec",action="store_true",     help="Enable code_exec scoring (runs model-generated Python locally — review tasks first)")
-    parser.add_argument("--html-report",    action="store_true",     help="Generate an interactive HTML visual report of the results")
+    parser.add_argument("--html-report",    nargs="?", const=True, default=None, metavar="PATH",
+                        help="Generate a self-contained static HTML leaderboard report (optional output file path; defaults to <output>/report_<timestamp>.html)")
     parser.add_argument("--pdf-report",     action="store_true",     help="Generate a PDF report from the HTML report (requires playwright)")
+    parser.add_argument("--report-from",    nargs="+", metavar="RESULT_FILE",
+                        help="Load saved JSON/JSONL result file(s), print summary (and export --html-report / --pdf-report if specified), and exit")
     parser.add_argument("--arena",          action="store_true",     help="Arena mode: pairwise ELO competition between all discovered models")
     parser.add_argument("--compare",        nargs=2, metavar=("BASELINE", "CANDIDATE"),
                         help="Compare two saved JSON/JSONL result files and exit")
@@ -154,10 +162,37 @@ def main():
                         help="API key for an external judge model (falls back to $OPENAI_API_KEY)")
     parser.add_argument("--judge-base-url", default=None, metavar="URL",
                         help="API base URL for an external judge model (required when --judge-model is not a discovered local model)")
+    return parser
+
+
+def main():
+    tasks_dir = _early_tasks_dir()
+    categories = available_categories(tasks_dir)
+
+    parser = build_parser(categories)
     args = parser.parse_args()
 
     if args.compare:
         compare_result_files(args.compare[0], args.compare[1], top_n=args.compare_top)
+        return
+
+    if args.report_from:
+        try:
+            loaded_results = load_results_for_report(args.report_from)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            console.print(f"[red]{exc}[/red]")
+            sys.exit(1)
+        print_report(loaded_results)
+        if args.html_report or args.pdf_report:
+            html_target = args.html_report if isinstance(args.html_report, str) else None
+            html_path = save_html_report(
+                loaded_results,
+                args.output,
+                output_path=html_target,
+                metadata={"Source": ", ".join(Path(p).name for p in args.report_from)},
+            )
+            if args.pdf_report:
+                save_pdf_report(html_path)
         return
 
     config = load_config(args.config)
@@ -370,7 +405,13 @@ def main():
         print_ab_thinking_summary(all_results)
     save_results(all_results, args.output)
     if args.html_report or args.pdf_report:
-        html_path = save_html_report(all_results, args.output)
+        html_target = args.html_report if isinstance(args.html_report, str) else None
+        html_path = save_html_report(
+            all_results,
+            args.output,
+            output_path=html_target,
+            expected_tasks=tasks,
+        )
         if args.pdf_report:
             save_pdf_report(html_path)
 
