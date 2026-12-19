@@ -1,4 +1,5 @@
 import json
+import statistics
 from dataclasses import dataclass
 
 import pytest
@@ -327,3 +328,102 @@ def test_run_model_stops_before_next_uncached_task_when_api_cost_budget_is_exhau
     assert [r["task"]["id"] for r in results] == ["task_a"]
     assert budget.spent == pytest.approx(0.0025)
     assert budget.exhausted
+
+
+def test_runs_per_task_includes_errored_runs_in_mean_and_std(monkeypatch, tmp_path):
+    class FakeRunner:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run_task(self, task):
+            good = {
+                "task_id": task["id"],
+                "response": "A",
+                "error": None,
+                "ttft_ms": None,
+                "total_ms": 1.0,
+                "tps": None,
+                "completion_tokens": 1,
+                "reasoning_tokens": 0,
+                "backend": "dummy",
+            }
+            errored = {
+                "task_id": task["id"],
+                "response": "",
+                "error": "timeout",
+                "ttft_ms": None,
+                "total_ms": None,
+                "tps": None,
+                "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "backend": "dummy",
+            }
+            return {
+                **good,
+                "sample_count": 3,
+                "_all_runs": [good, errored, errored],
+            }
+
+    monkeypatch.setattr(session, "ModelRunner", FakeRunner)
+
+    results = session.run_model(
+        model_info=DummyModel(),
+        backend=DummyBackend(),
+        tasks=[_task()],
+        bench_config={"runs_per_task": 3},
+        cached_records={},
+        jsonl_path=tmp_path / "results.jsonl",
+        allow_code_exec=False,
+        no_autoload=True,
+        judge_client=None,
+        judge_model=None,
+    )
+
+    assert len(results) == 1
+    assert results[0]["score"] == pytest.approx(1.0 / 3.0)
+    assert results[0]["score_std"] == pytest.approx(statistics.stdev([1.0, 0.0, 0.0]))
+    assert results[0]["passed"] is False
+    assert "_all_runs" not in results[0]
+
+
+def test_runs_per_task_all_errored_runs_scores_zero(monkeypatch, tmp_path):
+    class FakeRunner:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run_task(self, task):
+            errored = {
+                "task_id": task["id"],
+                "response": "",
+                "error": "API down",
+                "ttft_ms": None,
+                "total_ms": None,
+                "tps": None,
+                "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "backend": "dummy",
+            }
+            return {
+                **errored,
+                "sample_count": 2,
+                "_all_runs": [errored, dict(errored)],
+            }
+
+    monkeypatch.setattr(session, "ModelRunner", FakeRunner)
+
+    results = session.run_model(
+        model_info=DummyModel(),
+        backend=DummyBackend(),
+        tasks=[_task()],
+        bench_config={"runs_per_task": 2},
+        cached_records={},
+        jsonl_path=tmp_path / "results.jsonl",
+        allow_code_exec=False,
+        no_autoload=True,
+        judge_client=None,
+        judge_model=None,
+    )
+
+    assert results[0]["score"] == 0.0
+    assert results[0]["score_std"] == 0.0
+    assert results[0]["passed"] is False
