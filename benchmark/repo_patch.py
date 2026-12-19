@@ -18,12 +18,16 @@ _TIMEOUT_ERROR = 124
 _PROTECTED_FILENAMES = {
     "conftest.py",
     "pytest.ini",
+    "pytest.toml",
+    ".pytest.toml",
     "tox.ini",
     "sitecustomize.py",
+    "usercustomize.py",
 }
 _PROTECTED_ROOT_FILES = {
     "pyproject.toml",
     "setup.cfg",
+    "setup.py",
 }
 _PROTECTED_DIRS = {
     ".llm_bench_sentinel",
@@ -124,8 +128,17 @@ def _apply_response(response: str, workspace: Path) -> tuple[bool, str, int]:
     diff = _extract_unified_diff(response)
     if diff:
         protected_path = _first_protected_diff_path(diff)
+        has_symlink = _has_symlink_diff(diff)
+        if protected_path and has_symlink:
+            return False, f"repo_patch: protected path rejected (symlink mode 120000): {protected_path}", 0
         if protected_path:
             return False, f"repo_patch: protected path rejected: {protected_path}", 0
+        if has_symlink:
+            return False, "repo_patch: symlink diff rejected (mode 120000)", 0
+
+        for rel in _iter_diff_paths(diff):
+            if _safe_target(workspace, rel) is None:
+                return False, f"repo_patch: unsafe path rejected: {rel}", 0
 
         ok, detail, changed = _apply_simple_unified_diff(diff, workspace)
         if ok:
@@ -266,7 +279,7 @@ def _is_protected_harness_path(rel: str) -> bool:
     if any(part in _PROTECTED_DIRS for part in parts):
         return True
     name = parts[-1]
-    if name in _PROTECTED_FILENAMES:
+    if name in _PROTECTED_FILENAMES or name.endswith(".pth"):
         return True
     return len(parts) == 1 and name in _PROTECTED_ROOT_FILES
 
@@ -278,6 +291,133 @@ def _normal_rel_parts(rel: str) -> tuple[str, ...]:
     return tuple(part.lower() for part in rel_path.parts if part not in {"", "."})
 
 
+_GIT_SIMPLE_ESCAPES = {
+    "a": 0x07,
+    "b": 0x08,
+    "t": 0x09,
+    "n": 0x0A,
+    "v": 0x0B,
+    "f": 0x0C,
+    "r": 0x0D,
+    "\\": ord("\\"),
+    '"': ord('"'),
+}
+
+_SYMLINK_MODE_RE = re.compile(
+    r"^(?:(?:new file |deleted file |new |old |rename |copy )?mode\s+120000\b"
+    r"|index\s+[0-9a-fA-F]+\.\.[0-9a-fA-F]+\s+120000\b)"
+)
+
+
+def _extract_quoted_git_token(text: str) -> tuple[str, str] | None:
+    """If `text` starts with a git C-quoted path, return (unquoted, remainder)."""
+    if not text.startswith('"'):
+        return None
+    buf = bytearray()
+    i = 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            return buf.decode("utf-8", errors="replace"), text[i + 1:]
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt in "01234567":
+                oct_digits = nxt
+                j = i + 2
+                while j < n and len(oct_digits) < 3 and text[j] in "01234567":
+                    oct_digits += text[j]
+                    j += 1
+                buf.append(int(oct_digits, 8) & 0xFF)
+                i = j
+                continue
+            if nxt == "x" and i + 3 < n and all(c in "0123456789abcdefABCDEF" for c in text[i + 2:i + 4]):
+                buf.append(int(text[i + 2:i + 4], 16))
+                i += 4
+                continue
+            if nxt in _GIT_SIMPLE_ESCAPES:
+                buf.append(_GIT_SIMPLE_ESCAPES[nxt])
+                i += 2
+                continue
+            buf.extend(nxt.encode("utf-8"))
+            i += 2
+            continue
+        buf.extend(ch.encode("utf-8"))
+        i += 1
+    return None
+
+
+def _strip_ab_prefix(path: str) -> str:
+    if path == "/dev/null":
+        return ""
+    if path.startswith(("a/", "b/")):
+        return path[2:]
+    if len(path) > 2 and path[:2] in {"a\\", "b\\"}:
+        return path[2:]
+    return path
+
+
+def _parse_diff_header_path(raw: str, *, strip_ab: bool = True) -> str:
+    """Parse a path from a diff header line, unquoting git C-escapes."""
+    text = raw.lstrip()
+    parsed = _extract_quoted_git_token(text)
+    if parsed is not None:
+        path, _ = parsed
+    else:
+        path = text.split("\t", 1)[0].strip()
+        if path.startswith('"') and path.endswith('"') and len(path) >= 2:
+            inner = _extract_quoted_git_token(path)
+            if inner is not None:
+                path, _ = inner
+    if path == "/dev/null":
+        return ""
+    if strip_ab:
+        path = _strip_ab_prefix(path)
+    if path.startswith('"') and path.endswith('"') and len(path) >= 2:
+        inner = _extract_quoted_git_token(path)
+        if inner is not None:
+            path, _ = inner
+    return path
+
+
+def _parse_git_diff_header(line: str) -> list[str]:
+    rest = line[len("diff --git "):].strip()
+    if not rest:
+        return []
+    first_quoted = _extract_quoted_git_token(rest)
+    if first_quoted is not None:
+        old_raw, tail = first_quoted
+        tail = tail.strip()
+        second_quoted = _extract_quoted_git_token(tail)
+        new_raw = second_quoted[0] if second_quoted is not None else tail
+        return [p for p in (_strip_ab_prefix(old_raw), _strip_ab_prefix(new_raw)) if p]
+    if rest.endswith('"'):
+        parts = rest.rsplit(' "', 1)
+        if len(parts) == 2:
+            old_raw = parts[0].strip()
+            second_quoted = _extract_quoted_git_token('"' + parts[1])
+            if second_quoted is not None:
+                return [p for p in (_strip_ab_prefix(old_raw), _strip_ab_prefix(second_quoted[0])) if p]
+    tokens = rest.split()
+    if len(tokens) == 2:
+        return [p for p in (_strip_ab_prefix(tokens[0]), _strip_ab_prefix(tokens[1])) if p]
+    results: list[str] = []
+    if rest.startswith("a/") and " b/" in rest:
+        idx = rest.find(" b/")
+        while idx != -1:
+            old_cand = rest[2:idx]
+            new_cand = rest[idx + 3:]
+            if old_cand == new_cand:
+                return [old_cand]
+            results.extend([old_cand, new_cand])
+            idx = rest.find(" b/", idx + 3)
+    return results
+
+
+def _has_symlink_diff(diff: str) -> bool:
+    return any(_SYMLINK_MODE_RE.match(line) for line in diff.splitlines())
+
+
 def _first_protected_diff_path(diff: str) -> str | None:
     for rel in _iter_diff_paths(diff):
         if _is_protected_harness_path(rel):
@@ -286,18 +426,47 @@ def _first_protected_diff_path(diff: str) -> str | None:
 
 
 def _iter_diff_paths(diff: str):
-    for line in diff.splitlines():
+    lines = diff.splitlines()
+    in_hunk = False
+    is_symlink_section = False
+    for idx, line in enumerate(lines):
+        next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
         if line.startswith("diff --git "):
-            match = re.match(r"diff --git\s+a/(?P<old>\S+)\s+b/(?P<new>\S+)", line)
-            if match:
-                yield match.group("old")
-                yield match.group("new")
+            in_hunk = False
+            is_symlink_section = False
+            for path in _parse_git_diff_header(line):
+                yield path
             continue
-        if line.startswith(("--- ", "+++ ")):
-            raw = line[4:].strip()
-            if raw == "/dev/null":
-                continue
-            yield raw[2:] if raw.startswith(("a/", "b/")) else raw
+        if line.startswith("--- ") and (not in_hunk or next_line.startswith("+++ ")):
+            in_hunk = False
+            path = _parse_diff_header_path(line[4:], strip_ab=True)
+            if path:
+                yield path
+            continue
+        if not in_hunk and line.startswith("+++ "):
+            path = _parse_diff_header_path(line[4:], strip_ab=True)
+            if path:
+                yield path
+            continue
+        if not in_hunk and line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            _, _, rest = line.partition(" ")
+            _, _, raw_path = rest.partition(" ")
+            path = _parse_diff_header_path(raw_path, strip_ab=False)
+            if path:
+                yield path
+            continue
+        if not in_hunk and _SYMLINK_MODE_RE.match(line):
+            is_symlink_section = True
+            continue
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if in_hunk and is_symlink_section and line.startswith("+"):
+            target_raw = line[1:].strip()
+            if target_raw:
+                target_path = _parse_diff_header_path(target_raw, strip_ab=False)
+                if target_path:
+                    yield target_path
 
 
 def _run_test_command(command, workspace: Path, timeout_s: float) -> subprocess.CompletedProcess:
@@ -418,18 +587,32 @@ def _split_file_patches(diff: str) -> list[tuple[str, list[str]]]:
     patches: list[tuple[str, list[str]]] = []
     current_path: str | None = None
     current_lines: list[str] = []
+    in_hunk = False
 
-    for line in lines:
-        if line.startswith("+++ "):
-            raw = line[4:].strip()
-            if raw == "/dev/null":
+    for idx, line in enumerate(lines):
+        next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
+        if line.startswith("diff --git "):
+            current_path = None
+            current_lines = []
+            in_hunk = False
+            continue
+        if line.startswith("--- ") and (not in_hunk or next_line.startswith("+++ ")):
+            current_path = None
+            current_lines = []
+            in_hunk = False
+            continue
+        if not in_hunk and line.startswith("+++ "):
+            parsed = _parse_diff_header_path(line[4:], strip_ab=True)
+            if not parsed:
                 current_path = None
                 current_lines = []
                 continue
-            current_path = raw[2:] if raw.startswith("b/") else raw
+            current_path = parsed
             current_lines = []
             patches.append((current_path, current_lines))
             continue
+        if line.startswith("@@"):
+            in_hunk = True
         if current_path is not None:
             current_lines.append(line)
     return patches
@@ -487,7 +670,7 @@ def _apply_hunks(old_text: str, patch_lines: list[str]) -> tuple[bool, str]:
 
 
 def _count_changed_files_in_diff(diff: str) -> int:
-    paths = set(re.findall(r"^\+\+\+\s+b/(.+)$", diff, re.MULTILINE))
+    paths = {p for p in _iter_diff_paths(diff) if p}
     return len(paths) or 1
 
 

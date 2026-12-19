@@ -482,6 +482,8 @@ def run_model(
                 "n",
                 task["scoring"].get("samples", bench_config.get("runs_per_task", k)),
             )
+            if int(k) <= 0:
+                raise ValueError(f"pass_at_k: k={k} must be > 0")
             n = max(int(k), int(n))
             raws = runner.run_task_k(task, n)
             scored = score_pass_at_k(
@@ -499,11 +501,14 @@ def run_model(
                 judge_model=judge_model,
             )
             # When runs_per_task > 1, score every individual run and record variance.
-            all_runs = raw.pop("_all_runs", None)
+            all_runs = scored.pop("_all_runs", None)
+            raw.pop("_all_runs", None)
             if all_runs and len(all_runs) > 1:
                 per_run_scores = []
                 for r in all_runs:
-                    if not r.get("error"):
+                    if r.get("error"):
+                        per_run_scores.append(0.0)
+                    else:
                         s = score_response(
                             task, r,
                             allow_code_exec=allow_code_exec,

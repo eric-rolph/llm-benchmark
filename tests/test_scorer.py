@@ -473,6 +473,83 @@ class TestCodeExec:
         )
         assert s == 0.0
 
+    def test_rejects_pass_printed_before_sys_exit_zero(self):
+        s, d = score(
+            {"type": "code_exec", "test_code": "assert add(2, 3) == 5\nprint('PASS')"},
+            "```python\nimport sys\nprint('PASS')\nsys.exit(0)\ndef add(a, b): return 0\n```",
+            allow_code_exec=True,
+        )
+        assert s == 0.0
+        assert "sentinel" in d.lower()
+
+    def test_rejects_pass_printed_before_os_exit_zero(self):
+        s, d = score(
+            {"type": "code_exec", "test_code": "assert add(2, 3) == 5\nprint('PASS')"},
+            "```python\nimport os, sys\nprint('PASS', flush=True)\nos._exit(0)\ndef add(a, b): return 0\n```",
+            allow_code_exec=True,
+        )
+        assert s == 0.0
+        assert "sentinel" in d.lower()
+
+    def test_runs_in_isolated_per_task_temp_directory(self):
+        import tempfile
+        from pathlib import Path
+
+        marker_name = "isolated_code_exec_marker.txt"
+        parent_marker = Path(tempfile.gettempdir()) / marker_name
+        parent_marker.unlink(missing_ok=True)
+        try:
+            s, _ = score(
+                {"type": "code_exec", "test_code": "assert True\nprint('PASS')"},
+                (
+                    "```python\n"
+                    "import os\n"
+                    "from pathlib import Path\n"
+                    f"Path({marker_name!r}).write_text('ok', encoding='utf-8')\n"
+                    "assert Path(os.getcwd()).name.startswith('llm-bench-code-')\n"
+                    "```"
+                ),
+                allow_code_exec=True,
+            )
+            assert s == 1.0
+            assert not parent_marker.exists()
+        finally:
+            parent_marker.unlink(missing_ok=True)
+
+    def test_windows_job_object_enforces_memory_cap_when_win32(self, monkeypatch):
+        import sys
+        import benchmark.scorer as scorer_mod
+
+        if sys.platform != "win32":
+            pytest.skip("Windows Job Object test only runs on win32")
+
+        monkeypatch.setattr(scorer_mod, "_CODE_EXEC_MEM_LIMIT_BYTES", 48 * 1024 * 1024)
+        s, d = score(
+            {"type": "code_exec", "test_code": "print('PASS')"},
+            "```python\nbuf = bytearray(128 * 1024 * 1024)\n```",
+            allow_code_exec=True,
+        )
+        assert s == 0.0
+        assert "memoryerror" in d.lower() or "runtime error" in d.lower()
+
+    def test_set_unix_resource_limits_clamps_to_hard_limit(self, monkeypatch):
+        import sys
+        from types import SimpleNamespace
+        import benchmark.scorer as scorer_mod
+
+        calls = []
+        fake_resource = SimpleNamespace(
+            RLIMIT_AS=9,
+            RLIM_INFINITY=-1,
+            getrlimit=lambda _res: (64 * 1024 * 1024, 128 * 1024 * 1024),
+            setrlimit=lambda res, limits: calls.append((res, limits)),
+        )
+        monkeypatch.setitem(sys.modules, "resource", fake_resource)
+
+        scorer_mod._set_unix_resource_limits()
+
+        assert calls == [(9, (128 * 1024 * 1024, 128 * 1024 * 1024))]
+
 
 # ── error handling ────────────────────────────────────────────────────────────
 
@@ -702,6 +779,29 @@ class TestPassAtK:
         assert result["reasoning_tokens"] == 3
         assert result["total_tokens"] == 18
         assert result["api_cost"] == pytest.approx(0.003)
+
+    def test_empty_run_results_raises_value_error(self):
+        task_no_k = self._pass_k_task("contains", {"value": "hello"})
+        task_no_k["scoring"].pop("k")
+        with pytest.raises(ValueError, match="n > 0"):
+            score_pass_at_k(task_no_k, [])
+
+        task_with_k = self._pass_k_task("contains", {"value": "hello", "k": 1})
+        with pytest.raises(ValueError, match="n > 0"):
+            score_pass_at_k(task_with_k, [])
+
+    @pytest.mark.parametrize("bad_k", [0, -1, False, 1.5, "abc"])
+    def test_invalid_k_raises_value_error(self, bad_k):
+        task = self._pass_k_task("contains", {"value": "hello", "k": bad_k})
+        runs = [self._make_raw("hello")] * 2
+        with pytest.raises(ValueError):
+            score_pass_at_k(task, runs)
+
+    def test_k_greater_than_n_raises_value_error(self):
+        task = self._pass_k_task("contains", {"value": "hello", "k": 4})
+        runs = [self._make_raw("hello")] * 2
+        with pytest.raises(ValueError, match="k=4 > n=2"):
+            score_pass_at_k(task, runs)
 
 
 # ── logprob_choice ────────────────────────────────────────────────────────────

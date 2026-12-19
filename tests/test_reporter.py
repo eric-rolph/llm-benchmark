@@ -116,3 +116,51 @@ def test_print_task_result_shows_agent_loop_progress(monkeypatch):
     output = stream.getvalue()
     assert "progress=3/7" in output
     assert "termination=max_steps" in output
+
+
+def test_save_pdf_report_uses_file_uri(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    html_dir = tmp_path / "my reports"
+    html_dir.mkdir()
+    html_path = html_dir / "board.html"
+    html_path.write_text("<html><body>hi</body></html>", encoding="utf-8")
+
+    visited = []
+    pdf_calls = []
+
+    class FakePage:
+        def goto(self, url):
+            visited.append(url)
+
+        def wait_for_load_state(self, state):
+            pass
+
+        def pdf(self, **kwargs):
+            pdf_calls.append(kwargs)
+
+    class FakeBrowser:
+        def new_page(self):
+            return FakePage()
+
+        def close(self):
+            pass
+
+    class FakePlaywright:
+        def __enter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(launch=lambda **kw: FakeBrowser()))
+
+        def __exit__(self, *args):
+            pass
+
+    fake_sync_api = SimpleNamespace(sync_playwright=lambda: FakePlaywright())
+    monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace(sync_api=fake_sync_api))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    reporter.save_pdf_report(html_path)
+
+    assert visited == [html_path.resolve().as_uri()]
+    assert visited[0].startswith("file:///")
+    assert "%20" in visited[0]
+    assert pdf_calls[0]["path"] == html_path.with_suffix(".pdf")

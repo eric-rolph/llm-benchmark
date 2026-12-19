@@ -25,6 +25,7 @@ Scoring types:
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -926,10 +927,140 @@ def _score_line_count(response: str, scoring: dict):
     return 0.0, f"Got {len(lines)} lines, expected {expected}"
 
 
-# Maximum memory (bytes) the executed subprocess may allocate on Unix.
-# Has no effect on Windows (psutil-based limits would require an extra dep).
+# Maximum memory (bytes) the executed subprocess may allocate.
+# Enforced via RLIMIT_AS on Unix and a ctypes Job Object on Windows.
 _CODE_EXEC_MEM_LIMIT_BYTES = 512 * 1024 * 1024  # 512 MB
 _CODE_EXEC_TIMEOUT_S = 10
+
+
+def _set_unix_resource_limits() -> None:
+    """Applied in the child process before exec (Unix only)."""
+    try:
+        import resource  # noqa: PLC0415 — intentionally deferred
+    except ImportError:
+        return
+    rlimit_as = getattr(resource, "RLIMIT_AS", None)
+    if rlimit_as is None:
+        return
+    try:
+        _, hard = resource.getrlimit(rlimit_as)
+        limit = (
+            _CODE_EXEC_MEM_LIMIT_BYTES
+            if hard == resource.RLIM_INFINITY
+            else min(_CODE_EXEC_MEM_LIMIT_BYTES, hard)
+        )
+        resource.setrlimit(rlimit_as, (limit, limit))
+    except (ValueError, OSError):
+        pass  # Some platforms (e.g. macOS) don't support RLIMIT_AS — fail open
+
+
+def _attach_windows_memory_limit(proc, limit_bytes: int) -> int | None:
+    """Attach a Windows Job Object memory cap to `proc` when ctypes succeeds."""
+    if sys.platform != "win32":
+        return None
+    proc_handle = getattr(proc, "_handle", None)
+    if not isinstance(proc_handle, int) or isinstance(proc_handle, bool) or proc_handle <= 0:
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wintypes
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        job_object_extended_limit_info = 9
+        limit_process_memory = 0x00000100
+        limit_job_memory = 0x00000200
+        limit_kill_on_job_close = 0x00002000
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = (
+            limit_process_memory | limit_job_memory | limit_kill_on_job_close
+        )
+        info.ProcessMemoryLimit = limit_bytes
+        info.JobMemoryLimit = limit_bytes
+
+        if not kernel32.SetInformationJobObject(
+            job,
+            job_object_extended_limit_info,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            kernel32.CloseHandle(job)
+            return None
+
+        if not kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(proc_handle)):
+            kernel32.CloseHandle(job)
+            return None
+
+        return int(job)
+    except Exception:
+        return None
+
+
+def _close_windows_handle(handle: int | None, *, terminate: bool = False) -> None:
+    if not handle or sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        import ctypes.wintypes as wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if terminate:
+            kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel32.TerminateJobObject.restype = wintypes.BOOL
+            kernel32.TerminateJobObject(wintypes.HANDLE(handle), 1)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
+    except Exception:
+        pass
 
 
 def _score_code_exec(response: str, scoring: dict):
@@ -937,88 +1068,95 @@ def _score_code_exec(response: str, scoring: dict):
     if not code.strip():
         return 0.0, "code_exec: no Python code block found in response"
     test_code = scoring.get("test_code", "print('PASS')")
-    full_code = code + "\n\n" + test_code
-    tmp: str | None = None
+    sentinel = f"__LLM_BENCH_OK_{secrets.token_hex(16)}__"
+    sentinel_code = (
+        "import sys as _llm_bench_sys\n"
+        "_llm_bench_sys.stdout.flush()\n"
+        "_llm_bench_out = _llm_bench_sys.__stdout__ or _llm_bench_sys.stdout\n"
+        f"_llm_bench_out.write('\\n{sentinel}\\n')\n"
+        "_llm_bench_out.flush()\n"
+    )
+    full_code = f"{code.rstrip()}\n\n{test_code.rstrip()}\n\n{sentinel_code}"
 
     # On Unix, run the child in a new session so we can kill the entire
     # process group on timeout — prevents orphaned grandchild processes.
     _use_new_session = sys.platform != "win32"
 
-    def _set_resource_limits():
-        """Applied in the child process before exec (Unix only)."""
-        import resource  # noqa: PLC0415 — intentionally deferred
-        try:
-            resource.setrlimit(
-                resource.RLIMIT_AS,
-                (_CODE_EXEC_MEM_LIMIT_BYTES, _CODE_EXEC_MEM_LIMIT_BYTES),
-            )
-        except (ValueError, resource.error):
-            pass  # Some platforms don't support RLIMIT_AS — fail open
-
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".py", delete=False, encoding="utf-8"
-        ) as f:
-            f.write(full_code)
-            tmp = f.name
+        with tempfile.TemporaryDirectory(
+            prefix="llm-bench-code-", ignore_cleanup_errors=True
+        ) as tmp_dir:
+            script_path = os.path.join(tmp_dir, "main.py")
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write(full_code)
 
-        preexec = _set_resource_limits if _use_new_session else None
-        # Untrusted code must not inherit secrets (API keys etc.) from the
-        # benchmark process — pass a minimal whitelisted environment and run
-        # outside the repo so relative paths can't touch it.
-        _env_keep = ("PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
-                     "PATHEXT", "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONIOENCODING")
-        child_env = {k: v for k, v in os.environ.items() if k.upper() in _env_keep}
-        proc = subprocess.Popen(
-            [sys.executable, tmp],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=_use_new_session,
-            preexec_fn=preexec,
-            env=child_env,
-            cwd=tempfile.gettempdir(),
-        )
+            preexec = _set_unix_resource_limits if _use_new_session else None
+            # Untrusted code must not inherit secrets (API keys etc.) from the
+            # benchmark process — pass a minimal whitelisted environment and run
+            # inside an isolated per-task temp directory.
+            _env_keep = (
+                "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
+                "PATHEXT", "LANG", "LC_ALL", "PYTHONIOENCODING",
+            )
+            child_env = {k: v for k, v in os.environ.items() if k.upper() in _env_keep}
+            child_env["TMP"] = tmp_dir
+            child_env["TEMP"] = tmp_dir
+            child_env["TMPDIR"] = tmp_dir
 
-        try:
-            stdout, stderr = proc.communicate(timeout=_CODE_EXEC_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            # Kill the entire process group so spawned subprocesses don't survive.
-            if _use_new_session:
-                import os as _os
-                import signal as _signal
-                try:
-                    _os.killpg(_os.getpgid(proc.pid), _signal.SIGKILL)
-                except (ProcessLookupError, OSError):
-                    pass
-            else:
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                )
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-            proc.communicate()  # reap zombie
-            return 0.0, f"Execution timed out ({_CODE_EXEC_TIMEOUT_S} s)"
+            job_handle: int | None = None
+            proc = subprocess.Popen(
+                [sys.executable, script_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                start_new_session=_use_new_session,
+                preexec_fn=preexec,
+                env=child_env,
+                cwd=tmp_dir,
+            )
+            if sys.platform == "win32":
+                job_handle = _attach_windows_memory_limit(proc, _CODE_EXEC_MEM_LIMIT_BYTES)
 
-        if proc.returncode == 0 and "PASS" in stdout:
-            return 1.0, "All assertions passed"
-        if proc.returncode == 0:
-            return 0.5, f"Ran without error but no PASS marker: {stdout[:120]}"
-        return 0.0, f"Runtime error: {stderr[:300]}"
+            try:
+                stdout, stderr = proc.communicate(timeout=_CODE_EXEC_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                # Kill the entire process group / job so spawned subprocesses don't survive.
+                if _use_new_session:
+                    import signal as _signal
+                    try:
+                        os.killpg(os.getpgid(proc.pid), _signal.SIGKILL)
+                    except (ProcessLookupError, OSError):
+                        pass
+                else:
+                    _close_windows_handle(job_handle, terminate=True)
+                    job_handle = None
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                proc.communicate()  # reap zombie
+                return 0.0, f"Execution timed out ({_CODE_EXEC_TIMEOUT_S} s)"
+            finally:
+                _close_windows_handle(job_handle)
+
+            sentinel_ok = any(line.strip() == sentinel for line in stdout.splitlines())
+            if proc.returncode == 0 and not sentinel_ok:
+                return 0.0, "Code exited before test sentinel completed; rejecting zero-exit result"
+            if proc.returncode == 0 and "PASS" in stdout:
+                return 1.0, "All assertions passed"
+            if proc.returncode == 0:
+                return 0.5, f"Ran without error but no PASS marker: {stdout[:120]}"
+            return 0.0, f"Runtime error: {stderr[:300]}"
 
     except Exception as e:
         return 0.0, f"Exec error: {e}"
-    finally:
-        if tmp and os.path.exists(tmp):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
 
 
 def score_pass_at_k(
@@ -1040,7 +1178,19 @@ def score_pass_at_k(
     increasing the committed sample count.
     """
     n = len(run_results)
-    k = task["scoring"].get("k", n)  # target k for estimator; default to n (= current behaviour)
+    if n <= 0:
+        raise ValueError("pass_at_k: run_results must be non-empty (n > 0)")
+    raw_k = task["scoring"].get("k", n)  # target k for estimator; default to n (= current behaviour)
+    if raw_k is None:
+        raw_k = n
+    if isinstance(raw_k, bool) or (isinstance(raw_k, float) and not raw_k.is_integer()):
+        raise ValueError(f"pass_at_k: k={raw_k!r} must be a positive integer")
+    try:
+        k = int(raw_k)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"pass_at_k: invalid k={raw_k!r}") from exc
+    if k <= 0:
+        raise ValueError(f"pass_at_k: k={k} must be > 0")
     if k > n:
         raise ValueError(f"pass_at_k: k={k} > n={n} (cannot estimate pass@{k} from {n} samples)")
     inner_type = task["scoring"].get("inner_type", "code_exec")

@@ -463,7 +463,7 @@ def save_pdf_report(html_path: Path):
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             page = browser.new_page()
-            page.goto(f"file://{html_path.absolute()}")
+            page.goto(html_path.resolve().as_uri())
             page.wait_for_load_state("networkidle")
             page.pdf(path=pdf_path, format="A4", print_background=True)
             browser.close()

@@ -16,8 +16,10 @@ How it works:
 """
 from __future__ import annotations
 
+from collections import Counter
 import json
 import random
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -92,6 +94,16 @@ _ARENA_JUDGE_SYSTEM = (
 )
 
 
+def _sanitize_candidate_response(text: str) -> str:
+    """Escape response delimiter tags so candidates cannot inject judge context."""
+    return re.sub(
+        r"<\s*(/?\s*response_[ab]\b[^>]*)(>)?",
+        lambda m: f"&lt;{m.group(1)}{'&gt;' if m.group(2) else ''}",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
 def _judge_pair(
     prompt: str,
     response_a: str,
@@ -101,13 +113,12 @@ def _judge_pair(
 ) -> tuple[str, str, float | None]:
     """
     Ask the judge to compare two responses.
-    Returns (result, judge_reasoning, api_cost) where result is 'A', 'B', or
-    'TIE' and api_cost is provider-reported spend when available.
+    Returns (result, judge_reasoning, api_cost) where result is 'A', 'B',
+    'TIE', or 'ERROR' (on judge API/parse failure), and api_cost is
+    provider-reported spend when available.
     The display order is randomised, and the mapping is reversed in the result
     so position bias does not systematically favour one model.
     """
-    import re
-
     # Randomise display order to combat position bias
     swap = random.random() < 0.5
     if swap:
@@ -115,10 +126,12 @@ def _judge_pair(
     else:
         displayed_a, displayed_b = response_a, response_b
 
+    safe_a = _sanitize_candidate_response(displayed_a[:4000])
+    safe_b = _sanitize_candidate_response(displayed_b[:4000])
     user_msg = (
         f"Question:\n<question>\n{prompt}\n</question>\n\n"
-        f"Response [A]:\n<response_a>\n{displayed_a[:4000]}\n</response_a>\n\n"
-        f"Response [B]:\n<response_b>\n{displayed_b[:4000]}\n</response_b>"
+        f"Response [A]:\n<response_a>\n{safe_a}\n</response_a>\n\n"
+        f"Response [B]:\n<response_b>\n{safe_b}\n</response_b>"
     )
 
     try:
@@ -135,13 +148,14 @@ def _judge_pair(
         judge_text = resp.choices[0].message.content or ""
         judge_api_cost = usage_metadata(getattr(resp, "usage", None))["api_cost"]
     except Exception as exc:
-        return "TIE", f"Judge error: {exc}", None
+        return "ERROR", f"Judge error: {exc}", None
 
-    # Parse WINNER from last line
-    lines = [ln.strip() for ln in judge_text.strip().split("\n") if ln.strip()]
-    result = "TIE"
+    # Strip thinking/reasoning blocks so intermediate deliberations cannot trigger WINNER:
+    clean_judge_text = strip_thinking(judge_text)
+    lines = [ln.strip() for ln in clean_judge_text.split("\n") if ln.strip()]
+    result = "ERROR"
     for ln in reversed(lines):
-        m = re.search(r"WINNER:\s*(A|B|TIE)", ln, re.IGNORECASE)
+        m = re.search(r"\bWINNER:\s*(A|B|TIE)\b", ln, re.IGNORECASE)
         if m:
             raw = m.group(1).upper()
             if swap:
@@ -153,13 +167,18 @@ def _judge_pair(
     return result, judge_text, judge_api_cost
 
 
-def _unpack_judge_result(value) -> tuple[str, str, float | None]:
+def _unpack_judge_result(value) -> tuple[str, str, float | None, bool]:
     result = tuple(value)
     if len(result) == 2:
         winner, reasoning = result
-        return winner, reasoning, None
-    winner, reasoning, api_cost = result[:3]
-    return winner, reasoning, api_cost
+        api_cost, explicit_failed = None, False
+    elif len(result) == 3:
+        winner, reasoning, api_cost = result
+        explicit_failed = False
+    else:
+        winner, reasoning, api_cost, explicit_failed = result[:4]
+    judge_failed = bool(explicit_failed) or winner not in {"A", "B", "TIE"}
+    return winner, reasoning, api_cost, judge_failed
 
 
 # ── Arena runner ─────────────────────────────────────────────────────────────
@@ -175,27 +194,36 @@ def run_arena(
 ) -> dict[str, ArenaPlayer]:
     """
     Run a round-robin arena: every pair of models competes on every task.
-    Returns a dict of model_id -> ArenaPlayer with final ELO ratings.
+    Returns a dict of player_key -> ArenaPlayer with final ELO ratings.
     """
     if len(model_pairs) < 2:
         console.print("[red]Arena mode requires at least 2 models.[/red]")
         return {}
 
-    # Create players and runners
+    id_counts = Counter(model_info.id for model_info, _ in model_pairs)
+
+    # Create players and runners (disambiguate when backends share a model ID)
     players: dict[str, ArenaPlayer] = {}
     runners: dict[str, ModelRunner] = {}
     auto_load: dict[str, bool] = {}
     for model_info, backend in model_pairs:
         mid = model_info.id
-        players[mid] = ArenaPlayer(model_id=mid, backend_name=backend.name)
-        runners[mid] = ModelRunner(backend, mid, bench_config)
-        auto_load[mid] = backend.config.get("auto_load", False) and not no_autoload
+        base_key = f"{mid} [{backend.name}]" if id_counts[mid] > 1 else mid
+        player_key = base_key
+        suffix = 2
+        while player_key in players:
+            player_key = f"{base_key} #{suffix}"
+            suffix += 1
 
-    model_ids = list(players.keys())
-    total_matchups = len(tasks) * len(model_ids) * (len(model_ids) - 1) // 2
+        players[player_key] = ArenaPlayer(model_id=mid, backend_name=backend.name)
+        runners[player_key] = ModelRunner(backend, mid, bench_config)
+        auto_load[player_key] = backend.config.get("auto_load", False) and not no_autoload
+
+    player_keys = list(players.keys())
+    total_matchups = len(tasks) * len(player_keys) * (len(player_keys) - 1) // 2
     completed = 0
 
-    console.print(f"\n[bold]Arena Mode[/bold]  [dim]{len(model_ids)} models × {len(tasks)} tasks = {total_matchups} matchups[/dim]\n")
+    console.print(f"\n[bold]Arena Mode[/bold]  [dim]{len(player_keys)} models × {len(tasks)} tasks = {total_matchups} matchups[/dim]\n")
 
     for task in tasks:
         if api_cost_budget and api_cost_budget.exhausted:
@@ -207,64 +235,87 @@ def run_arena(
 
         # Pre-generate all responses for this task
         responses: dict[str, str] = {}
-        for mid in model_ids:
+        for key in player_keys:
             # Ensure the model is loaded (critical for LM Studio auto-load)
-            if auto_load[mid]:
-                runners[mid].ensure_model_loaded()
-            raw = runners[mid].run_task(task)
+            if auto_load[key]:
+                runners[key].ensure_model_loaded()
+            raw = runners[key].run_task(task)
             if api_cost_budget:
                 api_cost_budget.add_result(raw)
-            responses[mid] = strip_thinking(raw.get("response", ""))
+            responses[key] = strip_thinking(raw.get("response", ""))
 
-            if api_cost_budget and api_cost_budget.exhausted and len(responses) < len(model_ids):
+            if api_cost_budget and api_cost_budget.exhausted and len(responses) < len(player_keys):
                 console.print(
                     f"[yellow]Arena stopped during {task['id']} because API cost budget is exhausted "
                     f"(${api_cost_budget.spent:.4f} / ${api_cost_budget.limit:.4f}).[/yellow]"
                 )
                 break
 
-        if len(responses) < len(model_ids):
+        if len(responses) < len(player_keys):
             break
 
         # Round-robin pairwise comparison
         stop_for_budget = False
-        for i in range(len(model_ids)):
-            for j in range(i + 1, len(model_ids)):
-                mid_a, mid_b = model_ids[i], model_ids[j]
-                result, reasoning, judge_api_cost = _unpack_judge_result(_judge_pair(
-                    prompt=task["prompt"],
-                    response_a=responses[mid_a],
-                    response_b=responses[mid_b],
-                    judge_client=judge_client,
-                    judge_model=judge_model,
-                ))
+        for i in range(len(player_keys)):
+            for j in range(i + 1, len(player_keys)):
+                key_a, key_b = player_keys[i], player_keys[j]
+                result, reasoning, judge_api_cost, judge_failed = _unpack_judge_result(
+                    _judge_pair(
+                        prompt=task["prompt"],
+                        response_a=responses[key_a],
+                        response_b=responses[key_b],
+                        judge_client=judge_client,
+                        judge_model=judge_model,
+                    )
+                )
                 if api_cost_budget:
                     api_cost_budget.add_result({"api_cost": judge_api_cost})
                     stop_for_budget = api_cost_budget.exhausted
-                _update_elo(players[mid_a], players[mid_b], result)
 
                 completed += 1
-                winner_label = mid_a if result == "A" else (mid_b if result == "B" else "TIE")
+                if judge_failed:
+                    match_record = {
+                        "task_id": task["id"],
+                        "opponent": key_b,
+                        "result": "ERROR",
+                        "error": reasoning,
+                    }
+                    if judge_api_cost is not None:
+                        match_record["judge_api_cost"] = judge_api_cost
+                    players[key_a].history.append(match_record)
+                    players[key_b].history.append({**match_record, "opponent": key_a})
+                    console.print(
+                        f"  !  [dim]{task['id']:30s}[/dim]  "
+                        f"{key_a[:25]:25s} vs {key_b[:25]:25s}  "
+                        f"→ [red]JUDGE ERROR (ELO unchanged)[/red]  "
+                        f"[dim]({completed}/{total_matchups})[/dim]"
+                    )
+                else:
+                    _update_elo(players[key_a], players[key_b], result)
+                    winner_label = key_a if result == "A" else (key_b if result == "B" else "TIE")
 
-                # Record match history
-                match_record = {
-                    "task_id": task["id"],
-                    "opponent": mid_b,
-                    "result": result,
-                }
-                if judge_api_cost is not None:
-                    match_record["judge_api_cost"] = judge_api_cost
-                players[mid_a].history.append(match_record)
-                players[mid_b].history.append({**match_record, "opponent": mid_a,
-                                                "result": {"A": "B", "B": "A"}.get(result, result)})
+                    # Record match history
+                    match_record = {
+                        "task_id": task["id"],
+                        "opponent": key_b,
+                        "result": result,
+                    }
+                    if judge_api_cost is not None:
+                        match_record["judge_api_cost"] = judge_api_cost
+                    players[key_a].history.append(match_record)
+                    players[key_b].history.append({
+                        **match_record,
+                        "opponent": key_a,
+                        "result": {"A": "B", "B": "A"}.get(result, result),
+                    })
 
-                icon = {"A": "🏆", "B": "🏆", "TIE": "🤝"}.get(result, "?")
-                console.print(
-                    f"  {icon}  [dim]{task['id']:30s}[/dim]  "
-                    f"{mid_a[:25]:25s} vs {mid_b[:25]:25s}  "
-                    f"→ [bold]{winner_label[:30]}[/bold]  "
-                    f"[dim]({completed}/{total_matchups})[/dim]"
-                )
+                    icon = {"A": "🏆", "B": "🏆", "TIE": "🤝"}.get(result, "?")
+                    console.print(
+                        f"  {icon}  [dim]{task['id']:30s}[/dim]  "
+                        f"{key_a[:25]:25s} vs {key_b[:25]:25s}  "
+                        f"→ [bold]{winner_label[:30]}[/bold]  "
+                        f"[dim]({completed}/{total_matchups})[/dim]"
+                    )
                 if stop_for_budget:
                     break
             if stop_for_budget:
@@ -318,7 +369,7 @@ def print_arena_leaderboard(players: dict[str, ArenaPlayer]):
 
 def arena_results_payload(players: dict[str, ArenaPlayer]) -> dict:
     """Convert arena players into a JSON-serialisable payload."""
-    sorted_players = sorted(players.values(), key=lambda p: (-p.elo, p.model_id))
+    sorted_players = sorted(players.values(), key=lambda p: (-p.elo, p.model_id, p.backend_name))
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "initial_elo": _INITIAL_ELO,
