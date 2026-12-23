@@ -8,7 +8,7 @@ This guide covers: adding backends, adding tasks, adding scoring types, and subm
 ## Quick Start
 
 ```bash
-git clone https://github.com/ericrichardson/llm-benchmark.git
+git clone https://github.com/eric-rolph/llm-benchmark.git
 cd llm-benchmark
 ./setup.sh          # macOS/Linux
 # or: .\setup.ps1   # Windows
@@ -161,4 +161,4 @@ Scoring types are defined in `benchmark/scorer.py`.
 
 ## Questions?
 
-Open a [GitHub Discussion](https://github.com/ericrichardson/llm-benchmark/discussions) or file an [Issue](https://github.com/ericrichardson/llm-benchmark/issues).
+File an [Issue](https://github.com/eric-rolph/llm-benchmark/issues).
