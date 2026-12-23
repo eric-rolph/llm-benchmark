@@ -55,6 +55,9 @@ Dataset-driven tasks use `dataset` + `template` instead of `prompt`; see [Datase
 | `reasoning_summary` | string | backend/config | Optional Responses API reasoning summary mode such as `auto` |
 | `text_verbosity` | string | backend/config | Responses API text verbosity such as `low`, `medium`, or `high` |
 | `extra_body` | dict | backend/config | Extra Chat Completions request body for OpenAI-compatible providers, such as OpenRouter `reasoning.max_tokens` |
+| `few_shot`    | list | none | Example exchanges sent before the prompt; see [Few-Shot Examples](#few-shot-examples) |
+| `introduced`  | date | none | Date the task was added (`YYYY-MM-DD`), used by `--exclude-before` |
+| `contamination_risk` | string | none | `high` keeps a task that models may have memorised out of the headline composite and CI threshold |
 | `image_url`   | string/list | none | Remote image URL(s) for vision-language tasks |
 | `image_path`  | string/list | none | Local image path(s) for vision-language tasks |
 
@@ -62,8 +65,36 @@ Dataset-driven tasks use `dataset` + `template` instead of `prompt`; see [Datase
 
 ## Scoring Types
 
+There are 21. Text checks ignore upper and lower case. The types without a section below need only the keys shown in this table.
+
+| Type | Passes when |
+|---|---|
+| `numeric` | The number in the response closest to `answer`/`value` is within `tolerance` of it |
+| `exact` | Stripped, lowercased response equals expected |
+| `contains` | Response contains expected substring |
+| `multi_contains` | Response contains every string in `values`, or at least one string from every list in `groups` |
+| `fuzzy_match` | Either way round: the answer is in the response, or the response is in the answer. Handles valid paraphrases |
+| `contains_n` | Expected substring appears at least `min_count` times |
+| `not_contains` | None of the `forbidden` strings appear in the response |
+| `ends_with` | Last non-empty line's final word matches `answer` |
+| `word_count` | Response word count falls within `min` and `max` |
+| `regex` | Response matches `pattern` |
+| `json_keys` | Response parses as JSON and contains all `keys` |
+| `json_schema` | Response JSON satisfies lightweight object/array schema checks |
+| `line_count` | Non-empty line count equals `count` |
+| `code_exec` | Generated code block executes and prints `PASS` (needs `--allow-code-exec`) |
+| `repo_patch` | Model diff or file edits are applied to a fixture repo and pass visible and hidden tests (needs `--allow-code-exec`) |
+| `agent_loop` | Model uses tools against a fixture repo, and the final workspace passes hidden tests (needs `--allow-code-exec`) |
+| `logprob_choice` | Highest-probability one-token choice matches `answer`/`value` |
+| `workflow_trace` | JSON `tool_calls`, required args, and final or replayed `state` satisfy deterministic checks |
+| `pass_at_k` | Not pass or fail: estimates pass@k over `n`/`samples` independent attempts using `inner_type` scoring |
+| `llm_judge` | Judge model scores the response and returns `SCORE: N` (needs a judge) |
+| `rubric_judge` | Judge model scores weighted criteria and returns `RUBRIC_SCORE: N` (needs a judge) |
+
+A task passes at a score of 0.8 unless it sets `pass_threshold`.
+
 ### `numeric`
-Extracts the first number from the response and compares with optional tolerance.
+Takes the number in the response closest to the expected one and compares it with optional tolerance.
 
 ```yaml
 scoring:
@@ -281,7 +312,7 @@ scoring:
 ```
 
 ### `pass_at_k`
-Runs multiple attempts and estimates pass@k using an inner scorer.
+Runs multiple attempts and estimates pass@k using an inner scorer. The estimate uses the unbiased Chen et al. (2021) estimator.
 
 ```yaml
 scoring:
@@ -293,6 +324,8 @@ scoring:
     assert solve(5) == 42
     print("PASS")
 ```
+
+This reports pass@3 from five samples. If `n`/`samples` is omitted, the runner uses `benchmark.runs_per_task`, but never fewer than `k`.
 
 ### `workflow_trace`
 Scores a model-produced JSON workflow trace with deterministic checks. This is
@@ -366,13 +399,24 @@ scoring:
 ```
 
 ### `llm_judge`
-Scores subjective tasks with a configured judge model. Enable `judge.enabled: true`
-in `config.yaml`; the judge response must include a `SCORE: N` line.
+Scores subjective tasks with a configured judge model. The judge reasons step by step, then
+must output a `SCORE: N` line from 0 to 10, which becomes a score from 0.0 to 1.0.
+
+Turn the judge on with `--judge-model MODEL`, or in `config.yaml`:
+
+```yaml
+judge:
+  enabled: true
+  model: null   # null = use first discovered model
+```
+
+Then add tasks. `reference` is optional:
 
 ```yaml
 scoring:
   type: llm_judge
-  criteria: "Does the response answer the prompt accurately and concisely?"
+  criteria: "Is the explanation accurate, concise, and appropriate for a teenager?"
+  reference: "Quantum entanglement means two particles stay linked so measuring one instantly affects the other, no matter how far apart they are."
 ```
 
 ### `rubric_judge`
@@ -390,11 +434,65 @@ scoring:
 
 ---
 
+## Few-Shot Examples
+
+Add a `few_shot:` block to any task to show the model example exchanges before the actual prompt:
+
+```yaml
+- id: my_task
+  category: coding
+  prompt: "Write a Python function called `square(n)` that returns n squared."
+  few_shot:
+    - user: "Write a Python function called `cube(n)` that returns n cubed."
+      assistant: |
+        def cube(n):
+            return n ** 3
+  scoring:
+    type: code_exec
+    test_code: |
+      assert square(3) == 9
+      print('PASS')
+```
+
+---
+
+## Task Versions
+
+Add a `metadata:` block to a wrapped-dict file (Format B) to stamp a version on all its tasks:
+
+```yaml
+metadata:
+  version: 2
+
+tasks:
+  - id: my_task
+    ...
+```
+
+`task_version` and `task_hash` are saved in every JSONL row. `--resume` reuses a row only when the model,
+task id, version, content and run settings all match.
+
+---
+
+## Hugging Face Settings
+
+By default, runs do not contact Hugging Face. To use a model's own `generation_config.json` / `config.json`
+settings when its ID contains `/`, turn this on in `config.yaml`:
+
+```yaml
+benchmark:
+  hf_auto_config: true
+```
+
+Fetched settings are saved in the JSON and JSONL results as `hf_generation_config`.
+
+---
+
 ## Dataset Tasks
 
 Dataset-driven tasks use `dataset` + `template` instead of `prompt`. They are
 expanded only for real benchmark runs; dry-run schema validation does not load
-remote datasets.
+remote datasets. They need the optional extra: `pip install -e ".[datasets]"`.
 
 ```yaml
 - id: mmlu_anatomy
